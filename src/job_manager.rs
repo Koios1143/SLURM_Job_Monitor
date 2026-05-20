@@ -1,6 +1,6 @@
 //! Job Manager for SLURM job lifecycle management.
 
-use crate::utils::{parse_job_id, parse_sacct_output, run_slurm_command, JobId, JobStatus};
+use crate::utils::{parse_sacct_output, run_slurm_command, JobId, JobStatus};
 
 /// Write debug message to file
 fn debug_log(msg: &str) {
@@ -13,7 +13,6 @@ fn debug_log(msg: &str) {
         let _ = writeln!(f, "{}", msg);
     }
 }
-use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -27,9 +26,21 @@ pub struct JobInfo {
     pub start_time: String,
     pub end_time: String,
     pub elapsed: String,
+    pub time_limit: String,
+    pub node_list: String,
     pub work_dir: PathBuf,
     pub stdout_path: PathBuf,
     pub stderr_path: PathBuf,
+
+    // Resource allocation (from sacct)
+    pub num_cpus: String,
+    pub alloc_tres: String,
+    pub req_tres: String,
+
+    // Runtime resource usage (from sstat, only meaningful while running)
+    pub ave_cpu: String,
+    pub max_rss: String,
+    pub ave_rss: String,
 }
 
 /// Manages SLURM job submission, tracking, and status retrieval.
@@ -44,39 +55,6 @@ impl JobManager {
         Self {
             tracked_jobs: HashMap::new(),
         }
-    }
-
-    /// Submit a job using sbatch and return the job ID.
-    ///
-    /// # Arguments
-    /// * `sbatch_script` - Path to the SLURM batch script
-    /// * `extra_args` - Additional arguments to pass to sbatch
-    pub fn submit_job(&mut self, sbatch_script: &Path, extra_args: &[String]) -> Result<u64> {
-        if !sbatch_script.exists() {
-            anyhow::bail!("Script not found: {}", sbatch_script.display());
-        }
-
-        let mut cmd_args = vec!["sbatch"];
-        let extra_args_refs: Vec<&str> = extra_args.iter().map(|s| s.as_str()).collect();
-        cmd_args.extend(extra_args_refs);
-        cmd_args.push(sbatch_script.to_str().unwrap_or(""));
-
-        let result = run_slurm_command(&cmd_args, true)
-            .with_context(|| format!("Failed to submit job: {}", sbatch_script.display()))?;
-
-        let job_id = parse_job_id(&result.stdout)
-            .ok_or_else(|| anyhow::anyhow!("Could not parse job ID from sbatch output"))?;
-
-        // Track the job
-        let mut metadata = HashMap::new();
-        metadata.insert(
-            "script".to_string(),
-            sbatch_script.to_string_lossy().to_string(),
-        );
-        metadata.insert("submitted".to_string(), "true".to_string());
-        self.tracked_jobs.insert(JobId::from(job_id), metadata);
-
-        Ok(job_id)
     }
 
     /// Get the current status of a job.
@@ -141,7 +119,7 @@ impl JobManager {
                 "sacct",
                 "-j",
                 &id_str,
-                "--format=JobID,JobName,State,Start,End,Elapsed,WorkDir,StdOut,StdErr",
+                "--format=JobID,JobName,State,Start,End,Elapsed,Timelimit,NodeList,NCPUs,AllocTRES,ReqTRES,WorkDir,StdOut,StdErr",
                 "--parsable2",
             ],
             false,
@@ -156,6 +134,11 @@ impl JobManager {
                 info.start_time = parsed.get("Start").cloned().unwrap_or_default();
                 info.end_time = parsed.get("End").cloned().unwrap_or_default();
                 info.elapsed = parsed.get("Elapsed").cloned().unwrap_or_default();
+                info.time_limit = parsed.get("Timelimit").cloned().unwrap_or_default();
+                info.node_list = parsed.get("NodeList").cloned().unwrap_or_default();
+                info.num_cpus = parsed.get("NCPUs").cloned().unwrap_or_default();
+                info.alloc_tres = parsed.get("AllocTRES").cloned().unwrap_or_default();
+                info.req_tres = parsed.get("ReqTRES").cloned().unwrap_or_default();
 
                 let work_dir = parsed.get("WorkDir").cloned().unwrap_or_default();
                 info.work_dir = PathBuf::from(&work_dir);
@@ -181,6 +164,43 @@ impl JobManager {
         info.stderr_path = self.find_output_file(&cwd, job_id, "err");
 
         info
+    }
+
+    /// Fetch live runtime resource usage from `sstat` for a running job.
+    ///
+    /// Returns (AveCPU, MaxRSS, AveRSS). Only meaningful while the job is
+    /// actively running; sstat returns nothing for queued or finished jobs.
+    pub fn get_runtime_stats(&self, job_id: JobId) -> Option<(String, String, String)> {
+        let id_str = job_id.to_string();
+        let result = run_slurm_command(
+            &[
+                "sstat",
+                "-j",
+                &id_str,
+                "--format=AveCPU,MaxRSS,AveRSS",
+                "--noheader",
+                "--parsable2",
+            ],
+            false,
+        )
+        .ok()?;
+
+        if result.return_code != 0 || result.stdout.trim().is_empty() {
+            return None;
+        }
+
+        // sstat may emit one line per step (.batch, .extern, .0). Take the
+        // first non-empty line — typically the batch step has the data we want.
+        let line = result.stdout.lines().find(|l| !l.trim().is_empty())?;
+        let parts: Vec<&str> = line.split('|').collect();
+        if parts.len() < 3 {
+            return None;
+        }
+        Some((
+            parts[0].trim().to_string(),
+            parts[1].trim().to_string(),
+            parts[2].trim().to_string(),
+        ))
     }
 
     /// Resolve output path, replacing SLURM placeholders.

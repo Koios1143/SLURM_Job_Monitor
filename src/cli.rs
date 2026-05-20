@@ -8,20 +8,21 @@ fn debug_log(msg: &str) {
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open("/tmp/slurm_monitor_debug.log")
+        .open("/tmp/lazyslurm_debug.log")
     {
         let _ = writeln!(f, "{}", msg);
     }
 }
 use crate::log_tailer::{LogTailer, LogUpdate};
+use crate::partition_monitor::{fetch_partition_queue, PartitionMonitor, PartitionUpdate};
 use crate::status_monitor::{StatusMonitor, StatusUpdate};
 use crate::ui::{self, App};
 use crate::utils::{expand_array_job, get_all_job_ids_from_sacct, JobId};
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::Parser;
 use crossterm::{
     cursor::{Hide, Show},
-    event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind},
+    event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, MouseEventKind},
     execute, queue,
     terminal::{
         disable_raw_mode, enable_raw_mode, BeginSynchronizedUpdate, EndSynchronizedUpdate,
@@ -30,70 +31,39 @@ use crossterm::{
 };
 use ratatui::prelude::*;
 use std::io::{self, stdout};
-use std::path::PathBuf;
+use std::process::Command;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// SLURM Job Monitor - Real-time monitoring tool for SLURM jobs.
+/// lazyslurm - Real-time monitoring tool for SLURM jobs.
 #[derive(Parser)]
-#[command(name = "slurm-monitor")]
+#[command(name = "lazyslurm")]
 #[command(version = "0.1.0")]
 #[command(about = "Real-time monitoring tool for SLURM jobs")]
 pub struct Cli {
-    #[command(subcommand)]
-    pub command: Commands,
+    /// Job IDs to monitor. Supports array jobs: "8322" expands all subtasks,
+    /// "8322_5" monitors only that specific subtask. If empty, auto-discovers
+    /// all visible jobs from sacct and watches for new jobs.
+    pub job_ids: Vec<String>,
+    /// Editor to open log files (default: $VISUAL, $EDITOR, or vim)
+    #[arg(long)]
+    pub editor: Option<String>,
 }
 
-#[derive(Subcommand)]
-pub enum Commands {
-    /// Submit a SLURM job script and optionally start monitoring
-    Submit {
-        /// Path to the SLURM batch script
-        script: PathBuf,
-        /// Do not start monitoring after submission
-        #[arg(long)]
-        no_watch: bool,
-    },
-    /// Monitor one or more existing SLURM jobs
-    Watch {
-        /// Job IDs to monitor. Supports array jobs: "8322" expands all subtasks,
-        /// "8322_5" monitors only that specific subtask.
-        job_ids: Vec<String>,
-    },
-    /// List all currently tracked jobs
-    List,
-    /// Stop monitoring a specific job (does not cancel the job)
-    Stop {
-        /// Job ID to stop monitoring (e.g. "8322" or "8322_5")
-        job_id: String,
-    },
-}
-
-/// Handle the submit command.
-pub fn handle_submit(script: &PathBuf, no_watch: bool) -> Result<()> {
-    let mut job_manager = JobManager::new();
-    let job_id = job_manager
-        .submit_job(script, &[])
-        .context("Failed to submit job")?;
-
-    println!("Submitted job {}", job_id);
-
-    if !no_watch {
-        println!("Starting monitor...");
-        run_monitor(vec![JobId::from(job_id)], false)?;
-    } else {
-        println!(
-            "Job {} submitted. Use 'slurm-monitor watch {}' to monitor it.",
-            job_id, job_id
-        );
+/// Resolve editor command: CLI flag > $VISUAL > $EDITOR > "vim"
+fn resolve_editor(cli_editor: Option<&str>) -> String {
+    if let Some(editor) = cli_editor {
+        return editor.to_string();
     }
-
-    Ok(())
+    std::env::var("VISUAL")
+        .or_else(|_| std::env::var("EDITOR"))
+        .unwrap_or_else(|_| "vim".to_string())
 }
 
 /// Handle the watch command.
-pub fn handle_watch(job_id_strs: Vec<String>) -> Result<()> {
+pub fn handle_watch(job_id_strs: Vec<String>, editor: Option<&str>) -> Result<()> {
+    let editor = resolve_editor(editor);
     let (job_ids, auto_discover) = if job_id_strs.is_empty() {
         println!("No job IDs provided. Fetching all visible jobs from sacct...");
         let all_jobs = get_all_job_ids_from_sacct();
@@ -148,48 +118,12 @@ pub fn handle_watch(job_id_strs: Vec<String>) -> Result<()> {
         (expanded, false)
     };
 
-    run_monitor(job_ids, auto_discover)?;
-    Ok(())
-}
-
-/// Handle the list command.
-pub fn handle_list() -> Result<()> {
-    let job_manager = JobManager::new();
-    let all_jobs = get_all_job_ids_from_sacct();
-
-    if all_jobs.is_empty() {
-        println!("No tracked jobs");
-        return Ok(());
-    }
-
-    println!("Tracked jobs:");
-    for job_id in all_jobs {
-        let status = job_manager.get_job_status(job_id);
-        let info = job_manager.get_job_info(job_id);
-        let job_name = if info.job_name.is_empty() {
-            "N/A".to_string()
-        } else {
-            info.job_name
-        };
-        println!("  {}: {} - {}", job_id, status, job_name);
-    }
-
-    Ok(())
-}
-
-/// Handle the stop command.
-pub fn handle_stop(job_id_str: &str) -> Result<()> {
-    let job_id: JobId = job_id_str
-        .parse()
-        .with_context(|| format!("Invalid job ID: {}", job_id_str))?;
-    println!("Stopped tracking job {}", job_id);
-    println!("Note: This command is informational only in the Rust version.");
-    println!("The job continues running on SLURM.");
+    run_monitor(job_ids, auto_discover, &editor)?;
     Ok(())
 }
 
 /// Run the monitor UI.
-fn run_monitor(initial_job_ids: Vec<JobId>, auto_discover: bool) -> Result<()> {
+fn run_monitor(initial_job_ids: Vec<JobId>, auto_discover: bool, editor: &str) -> Result<()> {
     // Setup terminal
     enable_raw_mode()?;
     let mut stdout = stdout();
@@ -198,7 +132,7 @@ fn run_monitor(initial_job_ids: Vec<JobId>, auto_discover: bool) -> Result<()> {
     let mut terminal = Terminal::new(backend)?;
 
     // Create app state
-    let mut app = App::new();
+    let mut app = App::new(editor.to_string());
     app.auto_discover = auto_discover;
 
     // Initialize jobs
@@ -209,6 +143,7 @@ fn run_monitor(initial_job_ids: Vec<JobId>, auto_discover: bool) -> Result<()> {
     // Create channels for updates
     let (status_tx, status_rx) = mpsc::channel();
     let (log_tx, log_rx) = mpsc::channel();
+    let (part_tx, part_rx) = mpsc::channel();
 
     // Create job manager
     let job_manager = Arc::new(Mutex::new(JobManager::new()));
@@ -223,6 +158,10 @@ fn run_monitor(initial_job_ids: Vec<JobId>, auto_discover: bool) -> Result<()> {
     // Start log tailer
     let mut log_tailer = LogTailer::new(1.0);
     log_tailer.start_monitoring(log_tx.clone());
+
+    // Start partition monitor (system-wide view).
+    let mut partition_monitor = PartitionMonitor::new(5.0);
+    partition_monitor.start(part_tx);
 
     // Add initial log files to monitor
     for &job_id in &initial_job_ids {
@@ -241,6 +180,7 @@ fn run_monitor(initial_job_ids: Vec<JobId>, auto_discover: bool) -> Result<()> {
         &mut app,
         status_rx,
         log_rx,
+        part_rx,
         &job_manager,
         &log_tailer,
         &status_monitor,
@@ -249,6 +189,7 @@ fn run_monitor(initial_job_ids: Vec<JobId>, auto_discover: bool) -> Result<()> {
     // Cleanup
     status_monitor.stop_monitoring();
     log_tailer.stop_monitoring();
+    partition_monitor.stop();
     disable_raw_mode()?;
     execute!(
         terminal.backend_mut(),
@@ -260,12 +201,62 @@ fn run_monitor(initial_job_ids: Vec<JobId>, auto_discover: bool) -> Result<()> {
     result
 }
 
+fn suspend_and_open_editor(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    editor: &str,
+    path: &std::path::Path,
+) -> Result<()> {
+    disable_raw_mode()?;
+    execute!(
+        terminal.backend_mut(),
+        LeaveAlternateScreen,
+        DisableMouseCapture,
+        Show
+    )?;
+    terminal.clear()?;
+
+    // Spawn editor
+    let parts: Vec<&str> = editor.split_whitespace().collect();
+    let (cmd, args) = match parts.split_first() {
+        Some((c, a)) => (*c, a.to_vec()),
+        None => anyhow::bail!("Empty editor command"),
+    };
+
+    let mut cmd_obj = Command::new(cmd);
+    if !args.is_empty() {
+        cmd_obj.args(&args);
+    }
+    cmd_obj.arg(path);
+
+    let status = cmd_obj.status().context("Failed to execute editor")?;
+
+    if !status.success() {
+        // Editor exited with error, but still resume TUI
+        eprintln!("Editor exited with error (press Enter to continue)");
+    }
+
+    // Resume TUI: re-enter alternate screen, hide cursor, enable raw mode
+    enable_raw_mode()?;
+    execute!(
+        terminal.backend_mut(),
+        EnterAlternateScreen,
+        EnableMouseCapture,
+        Hide
+    )?;
+
+    // Clear the terminal to avoid stale content
+    terminal.clear()?;
+
+    Ok(())
+}
+
 /// Main event loop.
 fn run_event_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut App,
     status_rx: Receiver<StatusUpdate>,
     log_rx: Receiver<LogUpdate>,
+    part_rx: Receiver<PartitionUpdate>,
     job_manager: &Arc<Mutex<JobManager>>,
     log_tailer: &LogTailer,
     status_monitor: &StatusMonitor,
@@ -328,6 +319,25 @@ fn run_event_loop(
             }
         }
 
+        // Drain partition updates (keep only the latest snapshot).
+        let mut latest_part: Option<PartitionUpdate> = None;
+        while let Ok(u) = part_rx.try_recv() {
+            latest_part = Some(u);
+        }
+        if let Some(u) = latest_part {
+            app.partitions = u.partitions;
+            app.partition_total_running = u.total_running;
+            app.partition_total_pending = u.total_pending;
+            app.resort_partitions();
+            // If we're drilled into a partition queue, refresh it on this tick
+            // so the pending list stays roughly in sync with the partition view.
+            if let Some(p) = app.partition_queue_for.clone() {
+                let jobs = fetch_partition_queue(&p);
+                app.refresh_partition_queue(jobs);
+                app.resort_partition_queue();
+            }
+        }
+
         // Auto-discover new jobs
         if app.auto_discover && last_discovery.elapsed() >= discovery_interval {
             last_discovery = Instant::now();
@@ -362,57 +372,123 @@ fn run_event_loop(
             .unwrap_or_else(|| Duration::from_secs(0));
 
         if crossterm::event::poll(timeout)? {
-            if let Event::Key(key) = event::read()? {
-                if key.kind == KeyEventKind::Press {
-                    match key.code {
-                        KeyCode::Char('q') => {
-                            if app.is_in_scroll_mode() {
-                                app.exit_scroll_mode();
-                            } else {
+            match event::read()? {
+                Event::Key(key) => {
+                    if key.kind == KeyEventKind::Press {
+                        match key.code {
+                            KeyCode::Char('q') => {
+                                if app.is_in_scroll_mode() {
+                                    app.exit_scroll_mode();
+                                } else {
+                                    app.should_quit = true;
+                                }
+                            }
+                            KeyCode::Char('c') if key.modifiers.contains(event::KeyModifiers::CONTROL) => {
                                 app.should_quit = true;
                             }
+                            KeyCode::Tab => {
+                                app.switch_focus();
+                            }
+                            KeyCode::Char('n') => {
+                                app.prev_job();
+                            }
+                            KeyCode::Char('p') => {
+                                app.next_job();
+                            }
+                            KeyCode::Char('d') => {
+                                if let Some(job_id) = app.current_job_id {
+                                    status_monitor.remove_job_from_monitor(job_id);
+                                    log_tailer.remove_file(&format!("stdout_{}", job_id));
+                                    log_tailer.remove_file(&format!("stderr_{}", job_id));
+                                    app.remove_current_job();
+                                }
+                            }
+                            KeyCode::Char('+') | KeyCode::Char('=') => {
+                                app.zoomed = true;
+                            }
+                            KeyCode::Char('-') | KeyCode::Char('_') => {
+                                app.zoomed = false;
+                            }
+                            KeyCode::Up => {
+                                app.scroll_up(1);
+                            }
+                            KeyCode::Down => {
+                                app.scroll_down(1);
+                            }
+                            KeyCode::PageUp => {
+                                app.scroll_up(10);
+                            }
+                            KeyCode::PageDown => {
+                                app.scroll_down(10);
+                            }
+                            KeyCode::Home => {
+                                app.scroll_to_top();
+                            }
+                            KeyCode::End => {
+                                app.scroll_to_bottom();
+                            }
+                            KeyCode::Enter => {
+                                if app.focused_panel == crate::ui::app::FocusBlock::Partitions
+                                    && !app.in_partition_queue_mode()
+                                {
+                                    if let Some(name) = app.selected_partition_name().map(|s| s.to_string()) {
+                                        let jobs = fetch_partition_queue(&name);
+                                        app.open_partition_queue(name, jobs);
+                                        app.resort_partition_queue();
+                                    }
+                                } else if let Some(path) = app.get_focused_file_path() {
+                                    if path.exists() {
+                                        suspend_and_open_editor(terminal, &app.editor, &path)?;
+                                    }
+                                }
+                            }
+                            KeyCode::Esc | KeyCode::Backspace => {
+                                if app.in_partition_queue_mode() {
+                                    app.close_partition_queue();
+                                }
+                            }
+                            _ => {}
                         }
-                        KeyCode::Char('c') if key.modifiers.contains(event::KeyModifiers::CONTROL) => {
-                            app.should_quit = true;
-                        }
-                        KeyCode::Tab => {
-                            app.switch_focus();
-                        }
-                        KeyCode::Char('n') => {
-                            app.prev_job();
-                        }
-                        KeyCode::Char('p') => {
-                            app.next_job();
-                        }
-                        KeyCode::Char('d') => {
-                            if let Some(job_id) = app.current_job_id {
-                                status_monitor.remove_job_from_monitor(job_id);
-                                log_tailer.remove_file(&format!("stdout_{}", job_id));
-                                log_tailer.remove_file(&format!("stderr_{}", job_id));
-                                app.remove_current_job();
+                    }
+                }
+                Event::Mouse(mouse) => {
+                    match mouse.kind {
+                        MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
+                            if let Some(panel) = app.hit_test_panel(mouse.column, mouse.row) {
+                                app.focused_panel = panel;
+                                if panel == crate::ui::app::FocusBlock::JobList {
+                                    if let Some(col) = app.hit_test_joblist_header(mouse.column, mouse.row) {
+                                        app.cycle_joblist_sort(col);
+                                    } else if let Some(jid) = app.joblist_row_to_job(mouse.column, mouse.row) {
+                                        app.current_job_id = Some(jid);
+                                    }
+                                } else if panel == crate::ui::app::FocusBlock::Partitions {
+                                    if let Some(col) = app.hit_test_partition_header(mouse.column, mouse.row) {
+                                        if app.in_partition_queue_mode() {
+                                            app.cycle_partition_queue_sort(col);
+                                        } else {
+                                            app.cycle_partition_sort(col);
+                                        }
+                                    }
+                                }
                             }
                         }
-                        KeyCode::Up => {
-                            app.scroll_up(1);
+                        MouseEventKind::ScrollUp => {
+                            if let Some(panel) = app.hit_test_panel(mouse.column, mouse.row) {
+                                app.focused_panel = panel;
+                            }
+                            app.scroll_up(3);
                         }
-                        KeyCode::Down => {
-                            app.scroll_down(1);
-                        }
-                        KeyCode::PageUp => {
-                            app.scroll_up(10);
-                        }
-                        KeyCode::PageDown => {
-                            app.scroll_down(10);
-                        }
-                        KeyCode::Home => {
-                            app.scroll_to_top();
-                        }
-                        KeyCode::End => {
-                            app.scroll_to_bottom();
+                        MouseEventKind::ScrollDown => {
+                            if let Some(panel) = app.hit_test_panel(mouse.column, mouse.row) {
+                                app.focused_panel = panel;
+                            }
+                            app.scroll_down(3);
                         }
                         _ => {}
                     }
                 }
+                _ => {}
             }
         }
 

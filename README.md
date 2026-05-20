@@ -1,4 +1,4 @@
-# SLURM Job Monitor
+# lazyslurm
 
 A real-time TUI for monitoring SLURM jobs -- see status, stdout, and stderr in one place.
 
@@ -7,8 +7,9 @@ A real-time TUI for monitoring SLURM jobs -- see status, stdout, and stderr in o
 ## Features
 
 - Real-time status monitoring (QUEUED -> RUNNING -> COMPLETED/FAILED)
-- Live stdout/stderr tailing
+- Live stdout/stderr tailing with word-wrap
 - Multi-job support with easy switching
+- Multiple layout modes (Horizontal, Vertical, Stacked, FullLog)
 - Auto-discover jobs from `sacct`
 - Single binary, no runtime dependencies
 
@@ -19,21 +20,22 @@ A real-time TUI for monitoring SLURM jobs -- see status, stdout, and stderr in o
 ```bash
 cargo install --path .
 # or
-cargo build --release && cp target/release/slurm-monitor ~/.local/bin/
+cargo build --release && cp target/release/lazyslurm ~/.local/bin/
 ```
 
 ### Usage
 
 ```bash
 # Monitor all your jobs (auto-discovers from sacct)
-slurm-monitor watch
+lazyslurm
 
 # Monitor specific jobs
-slurm-monitor watch 12345 12346
-
-# Submit and monitor
-slurm-monitor submit my_job.sh
+lazyslurm 12345 12346
 ```
+
+Pass `--editor <cmd>` to override the editor used when opening log files with Enter. Resolution: `--editor` flag → `$VISUAL` → `$EDITOR` → `vim`.
+
+Run `lazyslurm --help` for detailed options.
 
 ## UI Controls
 
@@ -43,21 +45,15 @@ slurm-monitor submit my_job.sh
 | Up/Down | Scroll focused panel |
 | PgUp/PgDn | Scroll by page |
 | Home/End | Jump to top/bottom |
-| n/p | Next/previous job |
+| n | Previous job (vim-style) |
+| p | Next job (vim-style) |
 | d | Remove job from view |
+| l | Cycle layout mode |
+| Enter | Open focused log file in editor |
 | q | Exit scroll mode / quit |
 | Ctrl+C | Quit |
-
-## Commands
-
-| Command | Description |
-|---------|-------------|
-| `submit <script>` | Submit a batch script and start monitoring |
-| `watch [job_ids...]` | Monitor jobs (all visible jobs if none specified) |
-| `list` | List all tracked jobs with status |
-| `stop <job_id>` | Stop monitoring a job (does not cancel it) |
-
-Run `slurm-monitor <command> --help` for detailed options.
+| Mouse click | Switch stdout/stderr panel focus |
+| Mouse scroll | Scroll focused panel |
 
 ## Troubleshooting
 
